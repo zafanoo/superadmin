@@ -1,0 +1,1672 @@
+// lib/screens/superadmin_home_screen.dart
+import 'dart:math';
+import 'package:flutter/material.dart';
+import '../services/api_service.dart';
+import '../models/tenant.dart';
+import 'login_screen.dart';
+import 'mesin_list_screen.dart';
+import '../utils/double_back_exit.dart';
+
+class SuperadminHomeScreen extends StatefulWidget {
+  final Map<String, dynamic> user;
+  const SuperadminHomeScreen({super.key, required this.user});
+
+  @override
+  State<SuperadminHomeScreen> createState() => _SuperadminHomeScreenState();
+}
+
+class _SuperadminHomeScreenState extends State<SuperadminHomeScreen>
+    with TickerProviderStateMixin {
+  List<Tenant> tenants = [];
+  bool loading = true;
+
+  DateTimeRange? _selectedRange;
+  int? _totalRevenue;
+  bool loadingRevenue = false;
+  final Map<int, Map<String, int>> _tenantBreakdown = {};
+
+  late AnimationController _gradientController;
+  late AnimationController _particleController;
+  late Animation<double> _gradientAnimation;
+  final List<Particle> _particles = [];
+
+  @override
+  void initState() {
+    super.initState();
+    _initDefaultRange();
+    _initParticles();
+
+    _gradientController = AnimationController(
+      vsync: this,
+      duration: const Duration(seconds: 5),
+    )..repeat(reverse: true);
+
+    _particleController = AnimationController(
+      vsync: this,
+      duration: const Duration(seconds: 6),
+    )..repeat();
+
+    _gradientAnimation = Tween<double>(begin: 0.0, end: 1.0).animate(
+      CurvedAnimation(parent: _gradientController, curve: Curves.easeInOut),
+    );
+
+    fetchTenants();
+  }
+
+  void _initParticles() {
+    for (int i = 0; i < 20; i++) {
+      _particles.add(Particle());
+    }
+  }
+
+  void _initDefaultRange() {
+    final now = DateTime.now();
+    final s = DateTime(now.year, now.month, 1);
+    final e = DateTime(now.year, now.month + 1, 0);
+    _selectedRange = DateTimeRange(start: s, end: e);
+  }
+
+  @override
+  void dispose() {
+    _gradientController.dispose();
+    _particleController.dispose();
+    super.dispose();
+  }
+
+  Future<void> fetchTenants() async {
+    setState(() => loading = true);
+    try {
+      tenants = await ApiService.getTenants();
+    } catch (_) {
+      tenants = [];
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Row(
+              children: const [
+                Icon(Icons.error_outline, color: Colors.white),
+                SizedBox(width: 12),
+                Text('Gagal memuat tenant'),
+              ],
+            ),
+            backgroundColor: const Color(0xFF2A2A2A),
+            behavior: SnackBarBehavior.floating,
+            shape: RoundedRectangleBorder(
+              borderRadius: BorderRadius.circular(12),
+              side: const BorderSide(color: Color(0xFFEEFF00), width: 1.5),
+            ),
+          ),
+        );
+      }
+    } finally {
+      if (mounted) setState(() => loading = false);
+      await _loadRevenueAllTenants();
+    }
+  }
+
+  Future<void> _loadRevenueAllTenants() async {
+    if (tenants.isEmpty) {
+      setState(() {
+        _totalRevenue = 0;
+        _tenantBreakdown.clear();
+      });
+      return;
+    }
+
+    final range =
+        _selectedRange ??
+        (() {
+          final now = DateTime.now();
+          final s = DateTime(now.year, now.month, 1);
+          final e = DateTime(now.year, now.month + 1, 0);
+          return DateTimeRange(start: s, end: e);
+        })();
+
+    final endInclusive = DateTime(
+      range.end.year,
+      range.end.month,
+      range.end.day,
+      23,
+      59,
+      59,
+      999,
+    );
+
+    setState(() => loadingRevenue = true);
+
+    try {
+      int grandTotal = 0;
+      final Map<int, Map<String, int>> breakdown = {};
+
+      for (final t in tenants) {
+        int pembayaranMesin = 0;
+        int topupTotal = 0;
+
+        // 1. Pembayaran Mesin per outlet
+        for (final o in t.outlets) {
+          try {
+            final outletRevenue = await ApiService.getTotalPembayaranRange(
+              tenantId: t.id,
+              start: range.start,
+              end: endInclusive,
+              outlet: o.nama,
+            );
+            pembayaranMesin += outletRevenue ?? 0;
+            print(
+              'Tenant ${t.nama} - Outlet ${o.nama}: Mesin = ${outletRevenue ?? 0}',
+            );
+          } catch (e) {
+            print('Error loading pembayaran mesin ${o.nama}: $e');
+          }
+        }
+
+        // 2. Top Up per outlet
+        for (final o in t.outlets) {
+          try {
+            final topupSummary = await ApiService.getTopupSummary(
+              outlet: o.nama,
+              start: range.start,
+              end: endInclusive,
+            );
+            final outletTopup = (topupSummary as List).fold<int>(0, (
+              sum,
+              item,
+            ) {
+              final amt = item['totalTopup'] ?? item['total'] ?? item['amount'];
+              if (amt is String) {
+                return sum + (int.tryParse(amt) ?? 0);
+              } else if (amt is int) {
+                return sum + amt;
+              }
+              return sum;
+            });
+            topupTotal += outletTopup;
+            print('Tenant ${t.nama} - Outlet ${o.nama}: TopUp = $outletTopup');
+          } catch (e) {
+            print('Error loading topup outlet ${o.nama}: $e');
+          }
+        }
+
+        final totalTenant = pembayaranMesin + topupTotal;
+
+        print('=== TENANT ${t.nama} ===');
+        print('Pembayaran Mesin: $pembayaranMesin');
+        print('Top Up: $topupTotal');
+        print('Total: $totalTenant');
+        print('========================');
+
+        breakdown[t.id] = {
+          'mesin': pembayaranMesin,
+          'topup': topupTotal,
+          'total': totalTenant,
+        };
+
+        grandTotal += totalTenant;
+      }
+
+      if (!mounted) return;
+      setState(() {
+        _tenantBreakdown
+          ..clear()
+          ..addAll(breakdown);
+        _totalRevenue = grandTotal;
+      });
+    } catch (e) {
+      print('Error in _loadRevenueAllTenants: $e');
+    } finally {
+      if (mounted) setState(() => loadingRevenue = false);
+    }
+  }
+
+  int _parseAmount(dynamic raw) {
+    if (raw is int) return raw;
+    final s = raw?.toString() ?? '0';
+    final digits = s.replaceAll(RegExp(r'[^0-9-]'), '');
+    return int.tryParse(digits) ?? 0;
+  }
+
+  String _formatRupiah(num n) {
+    final s = n.toInt().toString();
+    final buf = StringBuffer();
+    for (int i = 0; i < s.length; i++) {
+      final idx = s.length - i;
+      buf.write(s[i]);
+      if (idx > 1 && idx % 3 == 1) buf.write('.');
+    }
+    return "Rp $buf";
+  }
+
+  String _formatRange(DateTimeRange? r) {
+    if (r == null) return 'Semua Tanggal';
+    final s = _fmt(r.start);
+    final e = _fmt(r.end);
+    return '$s - $e';
+  }
+
+  String _fmt(DateTime d) {
+    const bulan = [
+      'Jan',
+      'Feb',
+      'Mar',
+      'Apr',
+      'Mei',
+      'Jun',
+      'Jul',
+      'Agu',
+      'Sep',
+      'Okt',
+      'Nov',
+      'Des',
+    ];
+    return '${d.day.toString().padLeft(2, "0")} ${bulan[d.month - 1]} ${d.year}';
+  }
+
+  Future<void> _pickDateRange() async {
+    final now = DateTime.now();
+    final picked = await showDateRangePicker(
+      context: context,
+      firstDate: DateTime(now.year - 3, 1, 1),
+      lastDate: DateTime(now.year + 1, 12, 31),
+      initialDateRange: _selectedRange,
+      helpText: 'Pilih Rentang Tanggal',
+      confirmText: 'Terapkan',
+      cancelText: 'Batal',
+      builder: (ctx, child) => Theme(
+        data: Theme.of(ctx).copyWith(
+          dialogTheme: DialogThemeData(
+            backgroundColor: const Color(0xFF1A1A1A),
+            shape: RoundedRectangleBorder(
+              borderRadius: BorderRadius.circular(20),
+            ),
+          ),
+          colorScheme: Theme.of(ctx).colorScheme.copyWith(
+            primary: const Color(0xFFEEFF00),
+            onPrimary: const Color(0xFF000000),
+            surface: const Color(0xFF1A1A1A),
+            onSurface: const Color(0xFFEEFF00),
+          ),
+        ),
+        child: child!,
+      ),
+    );
+    if (picked != null) {
+      setState(() => _selectedRange = picked);
+      await _loadRevenueAllTenants();
+    }
+  }
+
+  void logout() {
+    Navigator.pushReplacement(
+      context,
+      PageRouteBuilder(
+        pageBuilder: (context, animation, secondaryAnimation) =>
+            const LoginScreen(),
+        transitionsBuilder: (context, animation, secondaryAnimation, child) {
+          return FadeTransition(
+            opacity: animation,
+            child: ScaleTransition(
+              scale: Tween<double>(begin: 1.05, end: 1.0).animate(
+                CurvedAnimation(parent: animation, curve: Curves.easeOut),
+              ),
+              child: child,
+            ),
+          );
+        },
+        transitionDuration: const Duration(milliseconds: 500),
+      ),
+    );
+  }
+
+  void showTambahTenantDialog() {
+    final namaController = TextEditingController();
+    showDialog(
+      context: context,
+      builder: (_) => _buildGlassDialog(
+        title: 'Tambah Tenant',
+        content: _buildTextField(namaController, 'Nama Tenant'),
+        onConfirm: () async {
+          final nama = namaController.text.trim();
+          if (nama.isEmpty) return;
+          try {
+            await ApiService.tambahTenant(nama);
+            if (mounted) Navigator.pop(context);
+            _showSuccessSnackBar('Tenant berhasil ditambah');
+            await fetchTenants();
+          } catch (_) {
+            _showErrorSnackBar('Gagal menambah tenant');
+          }
+        },
+      ),
+    );
+  }
+
+  void showHapusTenantDialog(Tenant tenant) {
+    showDialog(
+      context: context,
+      builder: (_) => _buildGlassDialog(
+        title: 'Hapus Tenant',
+        content: Text(
+          'Apakah yakin ingin menghapus tenant "${tenant.nama}"?',
+          style: const TextStyle(color: Color(0xFFEEFF00)),
+        ),
+        onConfirm: () async {
+          try {
+            await ApiService.hapusTenant(tenant.id);
+            if (mounted) Navigator.pop(context);
+            _showSuccessSnackBar('Tenant "${tenant.nama}" berhasil dihapus');
+            await fetchTenants();
+          } catch (_) {
+            _showErrorSnackBar('Gagal menghapus tenant');
+          }
+        },
+        confirmText: 'Hapus',
+        isDestructive: true,
+      ),
+    );
+  }
+
+  void showTambahOutletDialog(Tenant tenant) {
+    final namaController = TextEditingController();
+    final washerController = TextEditingController();
+    final dryerController = TextEditingController();
+
+    showDialog(
+      context: context,
+      builder: (_) => _buildGlassDialog(
+        title: 'Tambah Outlet - ${tenant.nama}',
+        content: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            _buildTextField(namaController, 'Nama Outlet'),
+            const SizedBox(height: 12),
+            _buildTextField(
+              washerController,
+              'Harga Washer',
+              keyboardType: TextInputType.number,
+            ),
+            const SizedBox(height: 12),
+            _buildTextField(
+              dryerController,
+              'Harga Dryer',
+              keyboardType: TextInputType.number,
+            ),
+          ],
+        ),
+        onConfirm: () async {
+          final nama = namaController.text.trim();
+          final washer = int.tryParse(washerController.text) ?? 0;
+          final dryer = int.tryParse(dryerController.text) ?? 0;
+          if (nama.isEmpty) return;
+          try {
+            await ApiService.tambahOutlet(
+              tenant.id,
+              nama,
+              washer,
+              dryer,
+              1000,
+              1000,
+            );
+
+            if (mounted) Navigator.pop(context);
+            _showSuccessSnackBar('Outlet berhasil ditambah');
+            await fetchTenants();
+          } catch (_) {
+            _showErrorSnackBar('Gagal menambah outlet');
+          }
+        },
+      ),
+    );
+  }
+
+  void showHapusOutletDialog(Tenant tenant, Outlet outlet) {
+    showDialog(
+      context: context,
+      builder: (_) => _buildGlassDialog(
+        title: 'Hapus Outlet',
+        content: Text(
+          'Apakah yakin ingin menghapus outlet "${outlet.nama}"?',
+          style: const TextStyle(color: Color(0xFFEEFF00)),
+        ),
+        onConfirm: () async {
+          try {
+            await ApiService.hapusOutlet(tenant.id, outlet.id);
+            if (mounted) Navigator.pop(context);
+            _showSuccessSnackBar('Outlet "${outlet.nama}" berhasil dihapus');
+            await fetchTenants();
+          } catch (_) {
+            _showErrorSnackBar('Gagal menghapus outlet');
+          }
+        },
+        confirmText: 'Hapus',
+        isDestructive: true,
+      ),
+    );
+  }
+
+  void showEditAliasDialog(Tenant tenant, Outlet outlet) {
+    final ctrl = TextEditingController(text: outlet.alias ?? '');
+    showDialog(
+      context: context,
+      builder: (_) => _buildGlassDialog(
+        title: 'Alias Outlet - ${outlet.nama}',
+        content: _buildTextField(ctrl, 'Alias (kosongkan untuk hapus)'),
+        onConfirm: () async {
+          final alias = ctrl.text.trim();
+          final ok = await ApiService.updateOutletAlias(
+            tenantId: tenant.id,
+            outletId: outlet.id,
+            alias: alias,
+          );
+          if (!mounted) return;
+          Navigator.pop(context);
+          if (ok) {
+            _showSuccessSnackBar('Alias outlet tersimpan');
+            await fetchTenants();
+          } else {
+            _showErrorSnackBar('Gagal menyimpan alias');
+          }
+        },
+      ),
+    );
+  }
+
+  void showTambahAkunDialog() {
+    String selectedRole = 'kasir';
+    Tenant? selectedTenant;
+    String? selectedOutlet;
+    final usernameController = TextEditingController();
+    final passwordController = TextEditingController();
+
+    showDialog(
+      context: context,
+      builder: (_) => StatefulBuilder(
+        builder: (context, setStateDialog) => Dialog(
+          backgroundColor: Colors.transparent,
+          child: Container(
+            constraints: const BoxConstraints(maxWidth: 400, maxHeight: 600),
+            decoration: BoxDecoration(
+              borderRadius: BorderRadius.circular(25),
+              border: Border.all(
+                color: const Color(0xFFEEFF00).withOpacity(0.3),
+                width: 1.5,
+              ),
+              gradient: LinearGradient(
+                begin: Alignment.topLeft,
+                end: Alignment.bottomRight,
+                colors: [
+                  Colors.white.withOpacity(0.1),
+                  Colors.white.withOpacity(0.05),
+                ],
+              ),
+              boxShadow: [
+                BoxShadow(
+                  color: Colors.black.withOpacity(0.5),
+                  blurRadius: 30,
+                  offset: const Offset(0, 15),
+                ),
+              ],
+            ),
+            child: Padding(
+              padding: const EdgeInsets.all(24),
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  const Text(
+                    'Tambah Akun',
+                    style: TextStyle(
+                      fontSize: 22,
+                      fontWeight: FontWeight.bold,
+                      color: Color(0xFFEEFF00),
+                    ),
+                  ),
+                  const SizedBox(height: 20),
+                  Flexible(
+                    child: SingleChildScrollView(
+                      child: Column(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          _buildDropdown<String>(
+                            value: selectedRole,
+                            items: const ['kasir', 'tenant'],
+                            onChanged: (val) =>
+                                setStateDialog(() => selectedRole = val!),
+                            hint: 'Role',
+                          ),
+                          const SizedBox(height: 12),
+                          _buildTextField(usernameController, 'Username'),
+                          const SizedBox(height: 12),
+                          _buildTextField(
+                            passwordController,
+                            'Password',
+                            obscureText: true,
+                          ),
+                          const SizedBox(height: 12),
+                          if (selectedRole == 'kasir') ...[
+                            _buildDropdown<Tenant>(
+                              value: selectedTenant,
+                              items: tenants,
+                              onChanged: (val) {
+                                setStateDialog(() {
+                                  selectedTenant = val;
+                                  selectedOutlet = null;
+                                });
+                              },
+                              hint: 'Tenant',
+                              displayText: (t) => t.nama,
+                            ),
+                            if (selectedTenant != null) ...[
+                              const SizedBox(height: 12),
+                              _buildDropdown<String>(
+                                value: selectedOutlet,
+                                items: selectedTenant!.outlets
+                                    .map((o) => o.nama)
+                                    .toList(),
+                                onChanged: (val) =>
+                                    setStateDialog(() => selectedOutlet = val),
+                                hint: 'Outlet',
+                              ),
+                            ],
+                          ],
+                          if (selectedRole == 'tenant')
+                            _buildDropdown<Tenant>(
+                              value: selectedTenant,
+                              items: tenants,
+                              onChanged: (val) =>
+                                  setStateDialog(() => selectedTenant = val),
+                              hint: 'Tenant',
+                              displayText: (t) => t.nama,
+                            ),
+                        ],
+                      ),
+                    ),
+                  ),
+                  const SizedBox(height: 24),
+                  Row(
+                    mainAxisAlignment: MainAxisAlignment.end,
+                    children: [
+                      TextButton(
+                        onPressed: () {
+                          Navigator.pop(context);
+                        },
+                        style: TextButton.styleFrom(
+                          foregroundColor: const Color(
+                            0xFFEEFF00,
+                          ).withOpacity(0.7),
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 20,
+                            vertical: 12,
+                          ),
+                        ),
+                        child: const Text('Batal'),
+                      ),
+                      const SizedBox(width: 12),
+                      ElevatedButton(
+                        onPressed: () async {
+                          final username = usernameController.text.trim();
+                          final password = passwordController.text.trim();
+
+                          if (username.isEmpty || password.isEmpty) {
+                            _showErrorSnackBar(
+                              'Username dan password tidak boleh kosong',
+                            );
+                            return;
+                          }
+
+                          Map<String, dynamic> body = {
+                            "username": username,
+                            "password": password,
+                          };
+
+                          if (selectedRole == 'kasir') {
+                            if (selectedTenant == null ||
+                                selectedOutlet == null) {
+                              _showErrorSnackBar(
+                                'Pilih tenant dan outlet terlebih dahulu',
+                              );
+                              return;
+                            }
+                            body['tenantId'] = selectedTenant!.id;
+                            body['outlet'] = selectedOutlet!;
+                            body['nama'] = username;
+                          } else {
+                            if (selectedTenant == null) {
+                              _showErrorSnackBar(
+                                'Pilih tenant terlebih dahulu',
+                              );
+                              return;
+                            }
+                            body['tenantId'] = selectedTenant!.id;
+                            body['nama'] = selectedTenant!.nama;
+                          }
+
+                          final success = await ApiService.tambahUser(
+                            selectedRole,
+                            body,
+                          );
+
+                          if (mounted) Navigator.pop(context);
+
+                          usernameController.dispose();
+                          passwordController.dispose();
+
+                          if (success) {
+                            _showSuccessSnackBar(
+                              'Akun $selectedRole berhasil ditambah',
+                            );
+                            await fetchTenants();
+                          } else {
+                            _showErrorSnackBar('Gagal menambah akun');
+                          }
+                        },
+                        style: ElevatedButton.styleFrom(
+                          backgroundColor: const Color(0xFFEEFF00),
+                          foregroundColor: const Color(0xFF000000),
+                          elevation: 5,
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 24,
+                            vertical: 12,
+                          ),
+                          shape: RoundedRectangleBorder(
+                            borderRadius: BorderRadius.circular(12),
+                          ),
+                        ),
+                        child: const Text(
+                          'Tambah',
+                          style: TextStyle(fontWeight: FontWeight.bold),
+                        ),
+                      ),
+                    ],
+                  ),
+                ],
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  void showHapusAkunDialog(BuildContext context) {
+    String? selectedRole;
+    String? selectedUser;
+    List<String> usernames = [];
+
+    Future<void> fetchUsers(String role) async {
+      final users = await ApiService.getUsers(role);
+      usernames = users.map((u) => u.username).toList();
+      selectedUser = null;
+    }
+
+    showDialog(
+      context: context,
+      builder: (context) => StatefulBuilder(
+        builder: (context, setStateDialog) {
+          return _buildGlassDialog(
+            title: 'Hapus Akun',
+            content: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                _buildDropdown<String>(
+                  value: selectedRole,
+                  items: const ["kasir", "tenant"],
+                  onChanged: (role) async {
+                    if (role == null) return;
+                    setStateDialog(() {
+                      selectedRole = role;
+                      usernames = [];
+                      selectedUser = null;
+                    });
+                    await fetchUsers(role);
+                    setStateDialog(() {});
+                  },
+                  hint: 'Pilih Role',
+                ),
+                const SizedBox(height: 12),
+                _buildDropdown<String>(
+                  value: selectedUser,
+                  items: usernames,
+                  onChanged: (user) =>
+                      setStateDialog(() => selectedUser = user),
+                  hint: 'Pilih User',
+                ),
+              ],
+            ),
+            onConfirm: () async {
+              if (selectedRole == null || selectedUser == null) return;
+              await ApiService.hapusUser(selectedRole!, selectedUser!);
+              if (mounted) Navigator.pop(context);
+              _showSuccessSnackBar("User $selectedUser berhasil dihapus");
+            },
+            confirmText: 'Hapus',
+            isDestructive: true,
+          );
+        },
+      ),
+    );
+  }
+
+  Widget _buildGlassDialog({
+    required String title,
+    required Widget content,
+    required VoidCallback onConfirm,
+    String confirmText = 'Simpan',
+    bool isDestructive = false,
+  }) {
+    return Dialog(
+      backgroundColor: Colors.transparent,
+      child: Container(
+        constraints: const BoxConstraints(maxWidth: 400),
+        decoration: BoxDecoration(
+          borderRadius: BorderRadius.circular(25),
+          border: Border.all(
+            color: const Color(0xFFEEFF00).withOpacity(0.3),
+            width: 1.5,
+          ),
+          gradient: LinearGradient(
+            begin: Alignment.topLeft,
+            end: Alignment.bottomRight,
+            colors: [
+              Colors.white.withOpacity(0.1),
+              Colors.white.withOpacity(0.05),
+            ],
+          ),
+          boxShadow: [
+            BoxShadow(
+              color: Colors.black.withOpacity(0.5),
+              blurRadius: 30,
+              offset: const Offset(0, 15),
+            ),
+          ],
+        ),
+        child: Padding(
+          padding: const EdgeInsets.all(24),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text(
+                title,
+                style: const TextStyle(
+                  fontSize: 22,
+                  fontWeight: FontWeight.bold,
+                  color: Color(0xFFEEFF00),
+                ),
+              ),
+              const SizedBox(height: 20),
+              content,
+              const SizedBox(height: 24),
+              Row(
+                mainAxisAlignment: MainAxisAlignment.end,
+                children: [
+                  TextButton(
+                    onPressed: () => Navigator.pop(context),
+                    style: TextButton.styleFrom(
+                      foregroundColor: const Color(0xFFEEFF00).withOpacity(0.7),
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 20,
+                        vertical: 12,
+                      ),
+                    ),
+                    child: const Text('Batal'),
+                  ),
+                  const SizedBox(width: 12),
+                  ElevatedButton(
+                    onPressed: onConfirm,
+                    style: ElevatedButton.styleFrom(
+                      backgroundColor: isDestructive
+                          ? Colors.red
+                          : const Color(0xFFEEFF00),
+                      foregroundColor: const Color(0xFF000000),
+                      elevation: 5,
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 24,
+                        vertical: 12,
+                      ),
+                      shape: RoundedRectangleBorder(
+                        borderRadius: BorderRadius.circular(12),
+                      ),
+                    ),
+                    child: Text(
+                      confirmText,
+                      style: const TextStyle(fontWeight: FontWeight.bold),
+                    ),
+                  ),
+                ],
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _buildTextField(
+    TextEditingController controller,
+    String label, {
+    bool obscureText = false,
+    TextInputType keyboardType = TextInputType.text,
+  }) {
+    return Container(
+      decoration: BoxDecoration(
+        borderRadius: BorderRadius.circular(12),
+        color: Colors.white.withOpacity(0.15),
+        border: Border.all(
+          color: const Color(0xFFEEFF00).withOpacity(0.3),
+          width: 1,
+        ),
+      ),
+      child: TextField(
+        controller: controller,
+        obscureText: obscureText,
+        keyboardType: keyboardType,
+        style: const TextStyle(color: Color(0xFFEEFF00), fontSize: 16),
+        decoration: InputDecoration(
+          labelText: label,
+          labelStyle: TextStyle(
+            color: const Color(0xFFEEFF00).withOpacity(0.7),
+          ),
+          border: InputBorder.none,
+          contentPadding: const EdgeInsets.symmetric(
+            horizontal: 16,
+            vertical: 14,
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _buildDropdown<T>({
+    required T? value,
+    required List<T> items,
+    required ValueChanged<T?> onChanged,
+    required String hint,
+    String Function(T)? displayText,
+  }) {
+    return Container(
+      decoration: BoxDecoration(
+        borderRadius: BorderRadius.circular(12),
+        color: Colors.white.withOpacity(0.15),
+        border: Border.all(
+          color: const Color(0xFFEEFF00).withOpacity(0.3),
+          width: 1,
+        ),
+      ),
+      padding: const EdgeInsets.symmetric(horizontal: 16),
+      child: DropdownButtonHideUnderline(
+        child: DropdownButton<T>(
+          value: value,
+          isExpanded: true,
+          hint: Text(
+            hint,
+            style: TextStyle(color: const Color(0xFFEEFF00).withOpacity(0.7)),
+          ),
+          dropdownColor: const Color(0xFF1A1A1A),
+          icon: const Icon(Icons.arrow_drop_down, color: Color(0xFFEEFF00)),
+          style: const TextStyle(color: Color(0xFFEEFF00), fontSize: 16),
+          items: items.map((item) {
+            return DropdownMenuItem<T>(
+              value: item,
+              child: Text(
+                displayText != null ? displayText(item) : item.toString(),
+              ),
+            );
+          }).toList(),
+          onChanged: onChanged,
+        ),
+      ),
+    );
+  }
+
+  void _showSuccessSnackBar(String message) {
+    if (!mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        content: Row(
+          children: [
+            const Icon(Icons.check_circle_outline, color: Color(0xFFEEFF00)),
+            const SizedBox(width: 12),
+            Expanded(child: Text(message)),
+          ],
+        ),
+        backgroundColor: const Color(0xFF2A2A2A),
+        behavior: SnackBarBehavior.floating,
+        shape: RoundedRectangleBorder(
+          borderRadius: BorderRadius.circular(12),
+          side: const BorderSide(color: Color(0xFFEEFF00), width: 1.5),
+        ),
+        margin: const EdgeInsets.all(16),
+      ),
+    );
+  }
+
+  void _showErrorSnackBar(String message) {
+    if (!mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        content: Row(
+          children: [
+            const Icon(Icons.error_outline, color: Colors.redAccent),
+            const SizedBox(width: 12),
+            Expanded(child: Text(message)),
+          ],
+        ),
+        backgroundColor: const Color(0xFF2A2A2A),
+        behavior: SnackBarBehavior.floating,
+        shape: RoundedRectangleBorder(
+          borderRadius: BorderRadius.circular(12),
+          side: const BorderSide(color: Colors.redAccent, width: 1.5),
+        ),
+        margin: const EdgeInsets.all(16),
+      ),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final superName = (widget.user['nama'] as String?) ?? 'Superadmin';
+    final totalPendapatanText = loadingRevenue
+        ? 'Menghitung...'
+        : _formatRupiah(_totalRevenue ?? 0);
+
+    return DoubleBackExit(
+      message: 'Tekan sekali lagi untuk keluar aplikasi',
+      child: Scaffold(
+        body: AnimatedBuilder(
+          animation: _gradientController,
+          builder: (context, child) {
+            return Container(
+              decoration: BoxDecoration(
+                gradient: LinearGradient(
+                  begin: Alignment.topLeft,
+                  end: Alignment.bottomRight,
+                  colors: [
+                    Color.lerp(
+                      const Color(0xFF0A0A0A),
+                      const Color(0xFF1A1A1A),
+                      _gradientAnimation.value,
+                    )!,
+                    const Color(0xFF000000),
+                    Color.lerp(
+                      const Color(0xFF1A1A00),
+                      const Color(0xFF2A2A00),
+                      _gradientAnimation.value,
+                    )!,
+                  ],
+                  stops: const [0.0, 0.5, 1.0],
+                ),
+              ),
+              child: Stack(
+                children: [
+                  AnimatedBuilder(
+                    animation: _particleController,
+                    builder: (context, child) {
+                      return CustomPaint(
+                        painter: ParticlePainter(
+                          particles: _particles,
+                          animationValue: _particleController.value,
+                        ),
+                        size: Size.infinite,
+                      );
+                    },
+                  ),
+                  NestedScrollView(
+                    headerSliverBuilder: (_, __) => [
+                      SliverAppBar(
+                        backgroundColor: Colors.transparent,
+                        floating: true,
+                        pinned: true,
+                        elevation: 0,
+                        flexibleSpace: Container(
+                          decoration: BoxDecoration(
+                            gradient: LinearGradient(
+                              begin: Alignment.topLeft,
+                              end: Alignment.bottomRight,
+                              colors: [
+                                Colors.white.withOpacity(0.1),
+                                Colors.white.withOpacity(0.05),
+                              ],
+                            ),
+                            border: Border(
+                              bottom: BorderSide(
+                                color: const Color(0xFFEEFF00).withOpacity(0.2),
+                                width: 1,
+                              ),
+                            ),
+                          ),
+                        ),
+                        titleSpacing: 0,
+                        title: Padding(
+                          padding: const EdgeInsets.only(left: 16),
+                          child: Row(
+                            children: [
+                              Container(
+                                padding: const EdgeInsets.all(8),
+                                decoration: BoxDecoration(
+                                  shape: BoxShape.circle,
+                                  gradient: const LinearGradient(
+                                    colors: [
+                                      Color(0xFFFFFF00),
+                                      Color(0xFFEEFF00),
+                                    ],
+                                  ),
+                                  boxShadow: [
+                                    BoxShadow(
+                                      color: const Color(
+                                        0xFFEEFF00,
+                                      ).withOpacity(0.3),
+                                      blurRadius: 10,
+                                      spreadRadius: 2,
+                                    ),
+                                  ],
+                                ),
+                                child: const Icon(
+                                  Icons.admin_panel_settings,
+                                  color: Color(0xFF000000),
+                                  size: 20,
+                                ),
+                              ),
+                              const SizedBox(width: 12),
+                              Expanded(
+                                child: Text(
+                                  superName,
+                                  style: const TextStyle(
+                                    fontSize: 20,
+                                    fontWeight: FontWeight.bold,
+                                    color: Color(0xFFEEFF00),
+                                  ),
+                                  overflow: TextOverflow.ellipsis,
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                        actions: [
+                          PopupMenuButton<String>(
+                            tooltip: 'Menu',
+                            icon: const Icon(
+                              Icons.more_vert,
+                              color: Color(0xFFEEFF00),
+                            ),
+                            color: const Color(0xFF1A1A1A),
+                            shape: RoundedRectangleBorder(
+                              borderRadius: BorderRadius.circular(15),
+                              side: BorderSide(
+                                color: const Color(0xFFEEFF00).withOpacity(0.3),
+                                width: 1,
+                              ),
+                            ),
+                            onSelected: (v) {
+                              if (v == 'tambah_tenant')
+                                showTambahTenantDialog();
+                              if (v == 'tambah_akun') showTambahAkunDialog();
+                              if (v == 'hapus_akun')
+                                showHapusAkunDialog(context);
+                            },
+                            itemBuilder: (_) => [
+                              _buildPopupMenuItem(
+                                Icons.store,
+                                'Tambah Tenant',
+                                'tambah_tenant',
+                              ),
+                              _buildPopupMenuItem(
+                                Icons.person_add,
+                                'Tambah Akun',
+                                'tambah_akun',
+                              ),
+                              _buildPopupMenuItem(
+                                Icons.person_remove,
+                                'Hapus Akun',
+                                'hapus_akun',
+                              ),
+                            ],
+                          ),
+                          IconButton(
+                            tooltip: 'Logout',
+                            icon: const Icon(
+                              Icons.logout_rounded,
+                              color: Colors.redAccent,
+                            ),
+                            onPressed: logout,
+                          ),
+                          const SizedBox(width: 8),
+                        ],
+                        bottom: PreferredSize(
+                          preferredSize: const Size.fromHeight(90),
+                          child: Padding(
+                            padding: const EdgeInsets.fromLTRB(16, 0, 16, 16),
+                            child: GestureDetector(
+                              onTap: _pickDateRange,
+                              child: Container(
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: 16,
+                                  vertical: 12,
+                                ),
+                                decoration: BoxDecoration(
+                                  borderRadius: BorderRadius.circular(15),
+                                  gradient: LinearGradient(
+                                    colors: [
+                                      Colors.white.withOpacity(0.15),
+                                      Colors.white.withOpacity(0.08),
+                                    ],
+                                  ),
+                                  border: Border.all(
+                                    color: const Color(
+                                      0xFFEEFF00,
+                                    ).withOpacity(0.3),
+                                    width: 1.5,
+                                  ),
+                                  boxShadow: [
+                                    BoxShadow(
+                                      color: const Color(
+                                        0xFFEEFF00,
+                                      ).withOpacity(0.1),
+                                      blurRadius: 10,
+                                      offset: const Offset(0, 4),
+                                    ),
+                                  ],
+                                ),
+                                child: Row(
+                                  children: [
+                                    Container(
+                                      padding: const EdgeInsets.all(8),
+                                      decoration: BoxDecoration(
+                                        color: const Color(
+                                          0xFFEEFF00,
+                                        ).withOpacity(0.2),
+                                        borderRadius: BorderRadius.circular(10),
+                                      ),
+                                      child: const Icon(
+                                        Icons.attach_money_rounded,
+                                        size: 20,
+                                        color: Color(0xFFEEFF00),
+                                      ),
+                                    ),
+                                    const SizedBox(width: 12),
+                                    Expanded(
+                                      child: Column(
+                                        mainAxisSize: MainAxisSize.min,
+                                        crossAxisAlignment:
+                                            CrossAxisAlignment.start,
+                                        children: [
+                                          const Text(
+                                            'Total Pendapatan (Mesin + Top Up)',
+                                            style: TextStyle(
+                                              fontSize: 11,
+                                              color: Color(0xFFEEFF00),
+                                              fontWeight: FontWeight.w400,
+                                            ),
+                                            overflow: TextOverflow.ellipsis,
+                                          ),
+                                          const SizedBox(height: 2),
+                                          Text(
+                                            totalPendapatanText,
+                                            style: const TextStyle(
+                                              fontWeight: FontWeight.bold,
+                                              fontSize: 16,
+                                              color: Color(0xFFEEFF00),
+                                            ),
+                                            overflow: TextOverflow.ellipsis,
+                                          ),
+                                        ],
+                                      ),
+                                    ),
+                                    const Icon(
+                                      Icons.calendar_today_rounded,
+                                      size: 18,
+                                      color: Color(0xFFEEFF00),
+                                    ),
+                                  ],
+                                ),
+                              ),
+                            ),
+                          ),
+                        ),
+                      ),
+                    ],
+                    body: loading
+                        ? const Center(
+                            child: CircularProgressIndicator(
+                              color: Color(0xFFEEFF00),
+                            ),
+                          )
+                        : RefreshIndicator(
+                            onRefresh: fetchTenants,
+                            color: const Color(0xFFEEFF00),
+                            backgroundColor: const Color(0xFF1A1A1A),
+                            child: tenants.isEmpty
+                                ? ListView(
+                                    children: [
+                                      const SizedBox(height: 120),
+                                      Center(
+                                        child: Column(
+                                          children: [
+                                            Icon(
+                                              Icons.store_outlined,
+                                              size: 80,
+                                              color: const Color(
+                                                0xFFEEFF00,
+                                              ).withOpacity(0.3),
+                                            ),
+                                            const SizedBox(height: 16),
+                                            Text(
+                                              'Belum ada tenant',
+                                              style: TextStyle(
+                                                color: const Color(
+                                                  0xFFEEFF00,
+                                                ).withOpacity(0.7),
+                                                fontSize: 16,
+                                              ),
+                                            ),
+                                          ],
+                                        ),
+                                      ),
+                                    ],
+                                  )
+                                : ListView.builder(
+                                    physics:
+                                        const AlwaysScrollableScrollPhysics(),
+                                    padding: const EdgeInsets.all(16),
+                                    itemCount: tenants.length,
+                                    itemBuilder: (_, i) {
+                                      final t = tenants[i];
+                                      final breakdown = _tenantBreakdown[t.id];
+                                      final mesin = breakdown?['mesin'] ?? 0;
+                                      final topup = breakdown?['topup'] ?? 0;
+                                      final total = breakdown?['total'] ?? 0;
+
+                                      return Container(
+                                        margin: const EdgeInsets.only(
+                                          bottom: 16,
+                                        ),
+                                        decoration: BoxDecoration(
+                                          borderRadius: BorderRadius.circular(
+                                            20,
+                                          ),
+                                          gradient: LinearGradient(
+                                            begin: Alignment.topLeft,
+                                            end: Alignment.bottomRight,
+                                            colors: [
+                                              Colors.white.withOpacity(0.12),
+                                              Colors.white.withOpacity(0.06),
+                                            ],
+                                          ),
+                                          border: Border.all(
+                                            color: const Color(
+                                              0xFFEEFF00,
+                                            ).withOpacity(0.3),
+                                            width: 1.5,
+                                          ),
+                                          boxShadow: [
+                                            BoxShadow(
+                                              color: Colors.black.withOpacity(
+                                                0.3,
+                                              ),
+                                              blurRadius: 15,
+                                              offset: const Offset(0, 8),
+                                            ),
+                                          ],
+                                        ),
+                                        child: Theme(
+                                          data: Theme.of(context).copyWith(
+                                            dividerColor: Colors.transparent,
+                                          ),
+                                          child: ExpansionTile(
+                                            tilePadding:
+                                                const EdgeInsets.symmetric(
+                                                  horizontal: 20,
+                                                  vertical: 8,
+                                                ),
+                                            iconColor: const Color(0xFFEEFF00),
+                                            collapsedIconColor: const Color(
+                                              0xFFEEFF00,
+                                            ),
+                                            title: Text(
+                                              t.nama,
+                                              style: const TextStyle(
+                                                fontWeight: FontWeight.bold,
+                                                fontSize: 18,
+                                                color: Color(0xFFEEFF00),
+                                              ),
+                                            ),
+                                            subtitle: Padding(
+                                              padding: const EdgeInsets.only(
+                                                top: 8,
+                                              ),
+                                              child: Column(
+                                                crossAxisAlignment:
+                                                    CrossAxisAlignment.start,
+                                                children: [
+                                                  Text(
+                                                    'Total: ${loadingRevenue ? "..." : _formatRupiah(total)}',
+                                                    style: TextStyle(
+                                                      fontWeight:
+                                                          FontWeight.w600,
+                                                      fontSize: 14,
+                                                      color: const Color(
+                                                        0xFFEEFF00,
+                                                      ).withOpacity(0.9),
+                                                    ),
+                                                  ),
+                                                  const SizedBox(height: 4),
+                                                  Text(
+                                                    'Mesin: ${loadingRevenue ? "..." : _formatRupiah(mesin)} • Top Up: ${loadingRevenue ? "..." : _formatRupiah(topup)}',
+                                                    style: TextStyle(
+                                                      fontSize: 11,
+                                                      color: const Color(
+                                                        0xFFEEFF00,
+                                                      ).withOpacity(0.6),
+                                                    ),
+                                                  ),
+                                                ],
+                                              ),
+                                            ),
+                                            children: [
+                                              if (t.outlets.isEmpty)
+                                                Padding(
+                                                  padding: const EdgeInsets.all(
+                                                    20,
+                                                  ),
+                                                  child: Text(
+                                                    'Belum ada outlet',
+                                                    style: TextStyle(
+                                                      color: const Color(
+                                                        0xFFEEFF00,
+                                                      ).withOpacity(0.6),
+                                                    ),
+                                                  ),
+                                                ),
+                                              ListView.builder(
+                                                shrinkWrap: true,
+                                                physics:
+                                                    const NeverScrollableScrollPhysics(),
+                                                itemCount: t.outlets.length,
+                                                itemBuilder: (_, j) {
+                                                  final o = t.outlets[j];
+                                                  final displayName =
+                                                      (o.alias != null &&
+                                                          o.alias!.isNotEmpty)
+                                                      ? o.alias!
+                                                      : o.nama;
+
+                                                  return Container(
+                                                    margin:
+                                                        const EdgeInsets.symmetric(
+                                                          horizontal: 16,
+                                                          vertical: 6,
+                                                        ),
+                                                    decoration: BoxDecoration(
+                                                      borderRadius:
+                                                          BorderRadius.circular(
+                                                            12,
+                                                          ),
+                                                      color: Colors.white
+                                                          .withOpacity(0.05),
+                                                    ),
+                                                    child: ListTile(
+                                                      title: Text(
+                                                        displayName,
+                                                        style: const TextStyle(
+                                                          fontWeight:
+                                                              FontWeight.w600,
+                                                          color: Color(
+                                                            0xFFEEFF00,
+                                                          ),
+                                                        ),
+                                                      ),
+                                                      subtitle: Text(
+                                                        "Washer: ${_formatRupiah(o.harga.washer)}, Dryer: ${_formatRupiah(o.harga.dryer)}",
+                                                        style: TextStyle(
+                                                          fontSize: 13,
+                                                          color: const Color(
+                                                            0xFFEEFF00,
+                                                          ).withOpacity(0.7),
+                                                        ),
+                                                      ),
+                                                      trailing: Wrap(
+                                                        spacing: 4,
+                                                        children: [
+                                                          IconButton(
+                                                            tooltip:
+                                                                'Lihat Mesin Outlet',
+                                                            icon: const Icon(
+                                                              Icons
+                                                                  .local_laundry_service_rounded,
+                                                              color: Color(
+                                                                0xFFEEFF00,
+                                                              ),
+                                                              size: 20,
+                                                            ),
+                                                            onPressed: () {
+                                                              Navigator.push(
+                                                                context,
+                                                                MaterialPageRoute(
+                                                                  builder: (_) =>
+                                                                      MesinListScreen(
+                                                                        outletName:
+                                                                            o.nama,
+                                                                        tenantId:
+                                                                            t.id,
+                                                                      ),
+                                                                ),
+                                                              );
+                                                            },
+                                                          ),
+                                                          IconButton(
+                                                            tooltip:
+                                                                'Edit Alias',
+                                                            icon: const Icon(
+                                                              Icons
+                                                                  .edit_note_rounded,
+                                                              size: 20,
+                                                            ),
+                                                            onPressed: () =>
+                                                                showEditAliasDialog(
+                                                                  t,
+                                                                  o,
+                                                                ),
+                                                            color: const Color(
+                                                              0xFFEEFF00,
+                                                            ),
+                                                          ),
+                                                          IconButton(
+                                                            tooltip:
+                                                                'Hapus Outlet',
+                                                            icon: const Icon(
+                                                              Icons
+                                                                  .delete_rounded,
+                                                              size: 20,
+                                                            ),
+                                                            onPressed: () =>
+                                                                showHapusOutletDialog(
+                                                                  t,
+                                                                  o,
+                                                                ),
+                                                            color: Colors
+                                                                .redAccent,
+                                                          ),
+                                                        ],
+                                                      ),
+                                                    ),
+                                                  );
+                                                },
+                                              ),
+                                              Padding(
+                                                padding: const EdgeInsets.all(
+                                                  16,
+                                                ),
+                                                child: Wrap(
+                                                  spacing: 12,
+                                                  runSpacing: 12,
+                                                  alignment:
+                                                      WrapAlignment.center,
+                                                  children: [
+                                                    _buildActionButton(
+                                                      icon: Icons
+                                                          .add_circle_outline,
+                                                      label: 'Tambah Outlet',
+                                                      onPressed: () =>
+                                                          showTambahOutletDialog(
+                                                            t,
+                                                          ),
+                                                      color: const Color(
+                                                        0xFFEEFF00,
+                                                      ),
+                                                    ),
+                                                    _buildActionButton(
+                                                      icon: Icons
+                                                          .delete_forever_rounded,
+                                                      label: 'Hapus Tenant',
+                                                      onPressed: () =>
+                                                          showHapusTenantDialog(
+                                                            t,
+                                                          ),
+                                                      color: Colors.redAccent,
+                                                    ),
+                                                  ],
+                                                ),
+                                              ),
+                                            ],
+                                          ),
+                                        ),
+                                      );
+                                    },
+                                  ),
+                          ),
+                  ),
+                ],
+              ),
+            );
+          },
+        ),
+        bottomNavigationBar: SafeArea(
+          top: false,
+          child: Container(
+            height: 56,
+            decoration: const BoxDecoration(
+              color: Color(0xFF000000),
+              border: Border(
+                top: BorderSide(color: Color(0xFFEEFF00), width: 1.5),
+              ),
+            ),
+            child: const Center(
+              child: Text(
+                '© 2025 ASMART App',
+                style: TextStyle(
+                  color: Color(0xFFEEFF00),
+                  fontWeight: FontWeight.bold,
+                  fontSize: 14,
+                  letterSpacing: 1,
+                ),
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  PopupMenuItem<String> _buildPopupMenuItem(
+    IconData icon,
+    String title,
+    String value,
+  ) {
+    return PopupMenuItem(
+      value: value,
+      child: Row(
+        children: [
+          Icon(icon, color: const Color(0xFFEEFF00), size: 20),
+          const SizedBox(width: 12),
+          Text(
+            title,
+            style: const TextStyle(color: Color(0xFFEEFF00), fontSize: 14),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildActionButton({
+    required IconData icon,
+    required String label,
+    required VoidCallback onPressed,
+    required Color color,
+  }) {
+    return SizedBox(
+      width: 130,
+      child: ElevatedButton(
+        onPressed: onPressed,
+        style: ElevatedButton.styleFrom(
+          backgroundColor: color.withOpacity(0.2),
+          foregroundColor: color,
+          elevation: 0,
+          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+          shape: RoundedRectangleBorder(
+            borderRadius: BorderRadius.circular(12),
+            side: BorderSide(color: color.withOpacity(0.5), width: 1),
+          ),
+        ),
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Icon(icon, size: 16),
+            const SizedBox(width: 6),
+            Flexible(
+              child: Text(
+                label,
+                style: const TextStyle(fontSize: 12),
+                overflow: TextOverflow.ellipsis,
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+class Particle {
+  double x = Random().nextDouble();
+  double y = Random().nextDouble();
+  double size = Random().nextDouble() * 2.5 + 0.5;
+  double speedX = (Random().nextDouble() - 0.5) * 0.002;
+  double speedY = (Random().nextDouble() - 0.5) * 0.002;
+  double opacity = Random().nextDouble() * 0.4 + 0.1;
+
+  void update() {
+    x += speedX;
+    y += speedY;
+
+    if (x < 0) x = 1;
+    if (x > 1) x = 0;
+    if (y < 0) y = 1;
+    if (y > 1) y = 0;
+  }
+}
+
+class ParticlePainter extends CustomPainter {
+  final List<Particle> particles;
+  final double animationValue;
+
+  ParticlePainter({required this.particles, required this.animationValue});
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    for (var particle in particles) {
+      particle.update();
+
+      final paint = Paint()
+        ..color = const Color(0xFFEEFF00).withOpacity(particle.opacity)
+        ..style = PaintingStyle.fill;
+
+      canvas.drawCircle(
+        Offset(particle.x * size.width, particle.y * size.height),
+        particle.size,
+        paint,
+      );
+    }
+  }
+
+  @override
+  bool shouldRepaint(ParticlePainter oldDelegate) => true;
+}
